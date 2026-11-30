@@ -3,7 +3,7 @@ import html
 import logging
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -72,6 +72,9 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
         keyboard=[
             [
                 KeyboardButton(text="📅 Расписание на сегодня"),
+                KeyboardButton(text="📅 Расписание на следующий день"),
+            ],
+            [
                 KeyboardButton(text="📆 Расписание на неделю"),
             ],
             [
@@ -81,6 +84,13 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
         ],
         resize_keyboard=True,
     )
+
+
+def get_next_study_date(today: date) -> date:
+    """Return the next day's date, skipping Sunday to Monday on Saturday."""
+    if today.weekday() == 5:  # Saturday -> Monday
+        return today + timedelta(days=2)
+    return today + timedelta(days=1)
 
 
 def category_keyboard() -> InlineKeyboardMarkup:
@@ -331,8 +341,7 @@ def build_router(
             reply_markup=main_menu_keyboard(),
         )
 
-    @router.message(F.text == "📅 Расписание на сегодня")
-    async def show_today(message: Message) -> None:
+    async def _send_day_schedule(message: Message, target_date: date, today: date) -> None:
         sub = storage.get_user(message.from_user.id)
         if not sub:
             await message.answer(
@@ -341,14 +350,24 @@ def build_router(
             )
             return
 
-        today = datetime.now(tz).date()
         try:
-            schedule = await client.get_week_schedule(sub.category, sub.target_id, today)
-            text = format_day_schedule(schedule, today)
+            schedule = await client.get_week_schedule(sub.category, sub.target_id, target_date)
+            text = format_day_schedule(schedule, target_date, today=today)
             await message.answer(text, reply_markup=main_menu_keyboard())
         except Exception as exc:
-            logger.exception("Ошибка получения расписания на сегодня")
+            logger.exception("Ошибка получения расписания на %s", target_date.isoformat())
             await message.answer(f"Не удалось получить расписание: {exc}")
+
+    @router.message(F.text == "📅 Расписание на сегодня")
+    async def show_today(message: Message) -> None:
+        today = datetime.now(tz).date()
+        await _send_day_schedule(message, today, today)
+
+    @router.message(F.text == "📅 Расписание на следующий день")
+    async def show_next_day(message: Message) -> None:
+        today = datetime.now(tz).date()
+        target_date = get_next_study_date(today)
+        await _send_day_schedule(message, target_date, today)
 
     @router.message(F.text == "📆 Расписание на неделю")
     async def show_week(message: Message) -> None:

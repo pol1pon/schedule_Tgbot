@@ -443,12 +443,16 @@ def _chunk_day_blocks(header: str, day_blocks: list[str]) -> list[str]:
     return messages
 
 
-def format_day_schedule(schedule: WeekSchedule, target_date: date) -> str:
+def format_day_schedule(
+    schedule: WeekSchedule,
+    target_date: date,
+    today: date | None = None,
+) -> str:
     date_iso = target_date.isoformat()
     day_lessons = [l for l in schedule.lessons if l.get("date") == date_iso]
 
     header = (
-        f"📅 <b>{_format_date_ru(date_iso, today=target_date)}</b>\n"
+        f"📅 <b>{_format_date_ru(date_iso, today=today)}</b>\n"
         f"{_format_role_header(schedule.category, schedule.target_name)}\n"
     )
 
