@@ -286,11 +286,11 @@ _DAY_SEPARATOR = "━━━━━━━━━━━━━━"
 
 
 def _lesson_header(lesson: dict[str, Any]) -> str:
-    num = lesson.get("lessonNumber", "?")
+    num_badge = _format_lesson_number(lesson.get("lessonNumber", "?"))
     start = str(lesson.get("startTime") or "").strip()
     end = str(lesson.get("endTime") or "").strip()
     time_part = f" <code>{html.escape(start)}–{html.escape(end)}</code>" if start and end else ""
-    return f"<b>{html.escape(str(num))} Пара</b>{time_part}"
+    return f"{num_badge}{time_part}"
 
 
 def _format_lesson(
@@ -392,7 +392,7 @@ def _format_gap(prev_lesson: dict[str, Any], curr_lesson: dict[str, Any]) -> str
     curr_start_min = _parse_hhmm(str(curr_lesson.get("startTime") or ""))
     if prev_end_min is not None and curr_start_min is not None:
         diff = curr_start_min - prev_end_min
-        if diff >= 30:
+        if diff >= 45:
             return f"⏳ <i>Окно: {_format_duration_ru(diff)}</i>"
         return None
 
@@ -549,7 +549,7 @@ def _format_modified_slot(
         if old_sig["time"] != new_sig["time"]:
             old_t = html.escape(old_sig["time"] or "—")
             new_t = html.escape(new_sig["time"] or "—")
-            hdr = f"<b>{num} Пара</b> <s>{old_t}</s> → <code>{new_t}</code>"
+            hdr = f"{_format_lesson_number(num)} <s>{old_t}</s> → <code>{new_t}</code>"
         else:
             hdr = _lesson_header(new_group[0])
 
@@ -592,7 +592,7 @@ def _format_modified_slot(
 
     old_text = "\n".join(_format_lesson(l, category) for l in old_group)
     new_text = "\n".join(_format_lesson(l, category) for l in new_group)
-    return f"<b>{num} Пара</b> 🔄\n<i>Было:</i>\n{old_text}\n<i>Стало:</i>\n{new_text}"
+    return f"{_format_lesson_number(num)} 🔄\n<i>Было:</i>\n{old_text}\n<i>Стало:</i>\n{new_text}"
 
 
 def format_schedule_diff(
