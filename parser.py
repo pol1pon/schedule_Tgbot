@@ -221,6 +221,31 @@ class ScheduleClient:
         )
 
 
+_NUMBER_EMOJIS = {
+    "0": "0️⃣",
+    "1": "1️⃣",
+    "2": "2️⃣",
+    "3": "3️⃣",
+    "4": "4️⃣",
+    "5": "5️⃣",
+    "6": "6️⃣",
+    "7": "7️⃣",
+    "8": "8️⃣",
+    "9": "9️⃣",
+}
+
+
+def _format_lesson_number(num: Any) -> str:
+    num_str = str(num) if num is not None else "?"
+    return _NUMBER_EMOJIS.get(num_str, f"<b>{html.escape(num_str)}.</b>")
+
+
+def _format_role_header(category: str, target_name: str) -> str:
+    if category == "groups":
+        return f"🎓 Группа: <b>{html.escape(target_name)}</b>"
+    return f"👨‍🏫 Преподаватель: <b>{html.escape(target_name)}</b>"
+
+
 def _format_date_ru(date_str: str) -> str:
     try:
         dt = datetime.strptime(date_str, "%Y-%m-%d").date()
@@ -231,14 +256,13 @@ def _format_date_ru(date_str: str) -> str:
 
 
 def _format_lesson(lesson: dict[str, Any], category: str) -> str:
-    num = lesson.get("lessonNumber", "?")
+    num_badge = _format_lesson_number(lesson.get("lessonNumber", "?"))
     start = lesson.get("startTime", "")
     end = lesson.get("endTime", "")
     time_part = f"{start}–{end}" if start and end else ""
 
     subject = html.escape(str((lesson.get("subject") or {}).get("name") or "Без названия"))
     cabinet = (lesson.get("cabinet") or {}).get("name")
-    cabinet_str = f" | ауд. <b>{html.escape(str(cabinet))}</b>" if cabinet else ""
 
     replacement = lesson.get("replacementType")
     repl_badge = (
@@ -246,6 +270,16 @@ def _format_lesson(lesson: dict[str, Any], category: str) -> str:
         if replacement and str(replacement).lower() != "none"
         else ""
     )
+
+    lines = [f"{num_badge} <b>{subject}</b>{repl_badge}"]
+
+    meta_parts: list[str] = []
+    if time_part:
+        meta_parts.append(f"🕒 <code>{time_part}</code>")
+    if cabinet:
+        meta_parts.append(f"🚪 ауд. <b>{html.escape(str(cabinet))}</b>")
+    if meta_parts:
+        lines.append(" · ".join(meta_parts))
 
     details: list[str] = []
     if category == "groups":
@@ -263,6 +297,7 @@ def _format_lesson(lesson: dict[str, Any], category: str) -> str:
         ]
         if subgroups:
             details.append(f"подгр. {', '.join(subgroups)}")
+        detail_icon = "👤"
     else:
         groups = []
         for g in lesson.get("unionGroups") or []:
@@ -274,12 +309,12 @@ def _format_lesson(lesson: dict[str, Any], category: str) -> str:
                 groups.append(f"{g_name} (подгр. {sub})" if sub else str(g_name))
         if groups:
             details.append(html.escape(", ".join(groups)))
+        detail_icon = "👥"
 
-    line1 = f"<b>{num}.</b> <code>{time_part}</code>{cabinet_str}{repl_badge}"
-    line2 = f"   {subject}"
     if details:
-        line2 += f"\n   <i>{' • '.join(details)}</i>"
-    return f"{line1}\n{line2}"
+        lines.append(f"{detail_icon} <i>{' · '.join(details)}</i>")
+
+    return "\n".join(lines)
 
 
 def format_day_schedule(schedule: WeekSchedule, target_date: date) -> str:
@@ -287,22 +322,20 @@ def format_day_schedule(schedule: WeekSchedule, target_date: date) -> str:
     day_lessons = [l for l in schedule.lessons if l.get("date") == date_iso]
     day_lessons.sort(key=lambda l: (int(l.get("lessonNumber") or 0), str(l.get("startTime") or "")))
 
-    role_label = "Группа" if schedule.category == "groups" else "Преподаватель"
     header = (
-        f"📅 <b>Расписание на {_format_date_ru(date_iso)}</b>\n"
-        f"{role_label}: <b>{html.escape(schedule.target_name)}</b>\n"
+        f"📅 <b>{_format_date_ru(date_iso)}</b>\n"
+        f"{_format_role_header(schedule.category, schedule.target_name)}\n"
     )
 
     if not day_lessons:
         return header + "\nЗанятий нет 🎉"
 
     body = "\n\n".join(_format_lesson(l, schedule.category) for l in day_lessons)
-    return f"{header}\n{body}"
+    return f"{header}\n<blockquote>{body}</blockquote>"
 
 
 def format_week_schedule(schedule: WeekSchedule, title_prefix: str = "📆 Расписание на неделю") -> list[str]:
     """Format weekly schedule, splitting into chunks if message exceeds Telegram limit."""
-    role_label = "Группа" if schedule.category == "groups" else "Преподаватель"
     period = ""
     if schedule.start_date and schedule.end_date:
         try:
@@ -314,7 +347,7 @@ def format_week_schedule(schedule: WeekSchedule, title_prefix: str = "📆 Ра�
 
     header = (
         f"<b>{html.escape(title_prefix)}{period}</b>\n"
-        f"{role_label}: <b>{html.escape(schedule.target_name)}</b>\n"
+        f"{_format_role_header(schedule.category, schedule.target_name)}\n"
     )
 
     if not schedule.lessons:
@@ -331,8 +364,8 @@ def format_week_schedule(schedule: WeekSchedule, title_prefix: str = "📆 Ра�
             by_date[d],
             key=lambda l: (int(l.get("lessonNumber") or 0), str(l.get("startTime") or "")),
         )
-        lessons_text = "\n".join(_format_lesson(l, schedule.category) for l in lessons)
-        day_blocks.append(f"📌 <b>{_format_date_ru(d)}</b>\n{lessons_text}")
+        lessons_text = "\n\n".join(_format_lesson(l, schedule.category) for l in lessons)
+        day_blocks.append(f"📌 <b>{_format_date_ru(d)}</b>\n<blockquote>{lessons_text}</blockquote>")
 
     messages: list[str] = []
     current = header

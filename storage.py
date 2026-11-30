@@ -14,6 +14,8 @@ class UserSubscription:
     notifications_enabled: bool
     last_hash: str | None
     last_week_start: str | None
+    next_week_hash: str | None = None
+    next_week_start: str | None = None
 
 
 class Storage:
@@ -39,7 +41,24 @@ class Storage:
                     notifications_enabled INTEGER NOT NULL DEFAULT 1,
                     last_hash TEXT,
                     last_week_start TEXT,
+                    next_week_hash TEXT,
+                    next_week_start TEXT,
                     updated_at TEXT NOT NULL
+                )
+                """
+            )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(users)").fetchall()
+            }
+            for col in ("next_week_hash", "next_week_start"):
+                if col not in existing_cols:
+                    conn.execute(f"ALTER TABLE users ADD COLUMN {col} TEXT")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
                 )
                 """
             )
@@ -53,6 +72,8 @@ class Storage:
         target_name: str,
         last_hash: str | None = None,
         last_week_start: str | None = None,
+        next_week_hash: str | None = None,
+        next_week_start: str | None = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
         with closing(self._connect()) as conn:
@@ -60,18 +81,31 @@ class Storage:
                 """
                 INSERT INTO users (
                     user_id, category, target_id, target_name,
-                    notifications_enabled, last_hash, last_week_start, updated_at
+                    notifications_enabled, last_hash, last_week_start,
+                    next_week_hash, next_week_start, updated_at
                 )
-                VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     category = excluded.category,
                     target_id = excluded.target_id,
                     target_name = excluded.target_name,
                     last_hash = excluded.last_hash,
                     last_week_start = excluded.last_week_start,
+                    next_week_hash = excluded.next_week_hash,
+                    next_week_start = excluded.next_week_start,
                     updated_at = excluded.updated_at
                 """,
-                (user_id, category, target_id, target_name, last_hash, last_week_start, now),
+                (
+                    user_id,
+                    category,
+                    target_id,
+                    target_name,
+                    last_hash,
+                    last_week_start,
+                    next_week_hash,
+                    next_week_start,
+                    now,
+                ),
             )
             conn.commit()
 
@@ -113,12 +147,50 @@ class Storage:
             )
             conn.commit()
 
+    def update_next_week_hash(
+        self,
+        category: str,
+        target_id: int,
+        content_hash: str,
+        week_start: str,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET next_week_hash = ?, next_week_start = ?, updated_at = ?
+                WHERE category = ? AND target_id = ?
+                """,
+                (content_hash, week_start, now, category, target_id),
+            )
+            conn.commit()
+
     def get_active_subscriptions(self) -> list[UserSubscription]:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT * FROM users WHERE notifications_enabled = 1"
             ).fetchall()
         return [self._row_to_sub(r) for r in rows]
+
+    def get_meta(self, key: str) -> str | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                (key,),
+            ).fetchone()
+        return str(row["value"]) if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                INSERT INTO meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+            conn.commit()
 
     @staticmethod
     def _row_to_sub(row: sqlite3.Row) -> UserSubscription:
@@ -130,4 +202,6 @@ class Storage:
             notifications_enabled=bool(row["notifications_enabled"]),
             last_hash=row["last_hash"],
             last_week_start=row["last_week_start"],
+            next_week_hash=row["next_week_hash"],
+            next_week_start=row["next_week_start"],
         )

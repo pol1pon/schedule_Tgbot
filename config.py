@@ -15,6 +15,7 @@ class Config:
     weekly_minute: int
     timezone: str
     db_path: str
+    admin_chat_id: int | None = None
 
 
 def load_config() -> Config:
@@ -29,6 +30,9 @@ def load_config() -> Config:
         "https://site.mstimetables.ru/01a00f53d32773b5b396bf3eb6f57ce2",
     ).rstrip("/")
 
+    admin_chat_id_raw = os.getenv("ADMIN_CHAT_ID", "").strip()
+    admin_chat_id = int(admin_chat_id_raw) if admin_chat_id_raw else None
+
     return Config(
         bot_token=token,
         schedule_url=schedule_url,
@@ -38,4 +42,5 @@ def load_config() -> Config:
         weekly_minute=int(os.getenv("WEEKLY_MINUTE", "30")),
         timezone=os.getenv("TIMEZONE", "Europe/Moscow").strip(),
         db_path=os.getenv("DB_PATH", "bot_data.db").strip(),
+        admin_chat_id=admin_chat_id,
     )

@@ -1,8 +1,10 @@
 import asyncio
 import html
 import logging
+import os
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -29,6 +31,7 @@ from parser import (
     ScheduleClient,
     ScheduleTarget,
     WeekSchedule,
+    compute_lessons_hash,
     format_day_schedule,
     format_week_schedule,
 )
@@ -282,6 +285,8 @@ def build_router(
         today = datetime.now(tz).date()
         last_hash = None
         last_week_start = None
+        next_week_hash = None
+        next_week_start = None
         try:
             schedule = await client.get_week_schedule(category, target_id, today)
             last_hash = schedule.content_hash
@@ -290,6 +295,15 @@ def build_router(
         except Exception:
             logger.exception("Не удалось сразу получить расписание при выборе")
 
+        try:
+            next_schedule = await client.get_week_schedule(
+                category, target_id, today + timedelta(days=7)
+            )
+            next_week_hash = next_schedule.content_hash
+            next_week_start = next_schedule.start_date
+        except Exception:
+            logger.exception("Не удалось сразу получить расписание на следующую неделю")
+
         storage.upsert_user(
             user_id=callback.from_user.id,
             category=category,
@@ -297,6 +311,8 @@ def build_router(
             target_name=target_name,
             last_hash=last_hash,
             last_week_start=last_week_start,
+            next_week_hash=next_week_hash,
+            next_week_start=next_week_start,
         )
         await state.clear()
 
@@ -373,18 +389,34 @@ async def _fetch_grouped_schedules(
     subs: list[UserSubscription],
     client: ScheduleClient,
     tz: ZoneInfo,
+    offset_days: int = 0,
 ) -> dict[tuple[str, int], WeekSchedule]:
-    today = datetime.now(tz).date()
+    target_date = datetime.now(tz).date() + timedelta(days=offset_days)
     unique_keys = {(s.category, s.target_id) for s in subs}
     results: dict[tuple[str, int], WeekSchedule] = {}
     for category, target_id in unique_keys:
         try:
             results[(category, target_id)] = await client.get_week_schedule(
-                category, target_id, today
+                category, target_id, target_date
             )
         except Exception:
             logger.exception("Ошибка при опросе расписания %s/%s", category, target_id)
     return results
+
+
+async def _send_schedule_notifications(
+    bot: Bot,
+    storage: Storage,
+    user_ids: list[int],
+    chunks: list[str],
+) -> None:
+    for uid in user_ids:
+        try:
+            await send_chunks(bot, uid, chunks)
+        except TelegramForbiddenError:
+            storage.set_notifications(uid, False)
+        except Exception:
+            logger.exception("Не удалось отправить обновление пользователю %s", uid)
 
 
 async def check_updates_job(
@@ -417,16 +449,53 @@ async def check_updates_job(
             chunks = format_week_schedule(
                 schedule, title_prefix="🔔 Расписание обновилось!"
             )
-            for uid in changed_users:
-                try:
-                    await send_chunks(bot, uid, chunks)
-                except TelegramForbiddenError:
-                    storage.set_notifications(uid, False)
-                except Exception:
-                    logger.exception("Не удалось отправить обновление пользователю %s", uid)
+            await _send_schedule_notifications(bot, storage, changed_users, chunks)
 
         storage.update_target_hash(
             category, target_id, schedule.content_hash, schedule.start_date
+        )
+
+    next_schedules = await _fetch_grouped_schedules(subs, client, tz, offset_days=7)
+    empty_hash = compute_lessons_hash([])
+
+    for (category, target_id), next_schedule in next_schedules.items():
+        group_subs = [
+            s for s in subs if s.category == category and s.target_id == target_id
+        ]
+        published_users: list[int] = []
+        updated_users: list[int] = []
+        for sub in group_subs:
+            if sub.next_week_start is None:
+                continue
+            if sub.next_week_start != next_schedule.start_date:
+                if next_schedule.lessons:
+                    published_users.append(sub.user_id)
+            elif (
+                sub.next_week_hash is not None
+                and sub.next_week_hash != next_schedule.content_hash
+                and next_schedule.lessons
+            ):
+                if sub.next_week_hash == empty_hash:
+                    published_users.append(sub.user_id)
+                else:
+                    updated_users.append(sub.user_id)
+
+        if published_users:
+            chunks = format_week_schedule(
+                next_schedule,
+                title_prefix="🆕 Появилось расписание на следующую неделю!",
+            )
+            await _send_schedule_notifications(bot, storage, published_users, chunks)
+
+        if updated_users:
+            chunks = format_week_schedule(
+                next_schedule,
+                title_prefix="🔔 Расписание на следующую неделю обновилось!",
+            )
+            await _send_schedule_notifications(bot, storage, updated_users, chunks)
+
+        storage.update_next_week_hash(
+            category, target_id, next_schedule.content_hash, next_schedule.start_date
         )
 
 
@@ -466,6 +535,47 @@ async def weekly_schedule_job(
         )
 
 
+def get_build_id(build_id_path: str = ".build_id") -> str | None:
+    env_build_id = os.getenv("BUILD_ID", "").strip()
+    if env_build_id:
+        return env_build_id
+    path = Path(build_id_path)
+    if path.is_file():
+        text = path.read_text(encoding="utf-8").strip()
+        return text or None
+    return None
+
+
+async def notify_build_update(
+    bot: Bot,
+    storage: Storage,
+    config: Config,
+    build_id: str | None,
+) -> None:
+    if not build_id:
+        return
+
+    prev_build_id = storage.get_meta("last_build_id")
+    storage.set_meta("last_build_id", build_id)
+
+    if prev_build_id is None or prev_build_id == build_id:
+        return
+
+    if config.admin_chat_id is not None:
+        recipients = [config.admin_chat_id]
+    else:
+        recipients = [s.user_id for s in storage.get_active_subscriptions()]
+
+    if not recipients:
+        return
+
+    text = (
+        "🚀 <b>Бот обновлён и перезапущен!</b>\n"
+        f"Сборка: <code>{html.escape(build_id)}</code>"
+    )
+    await _send_schedule_notifications(bot, storage, recipients, [text])
+
+
 async def main() -> None:
     config = load_config()
     storage = Storage(config.db_path)
@@ -478,6 +588,8 @@ async def main() -> None:
     )
     dp = Dispatcher()
     dp.include_router(build_router(config, storage, client, cache))
+
+    await notify_build_update(bot, storage, config, get_build_id())
 
     scheduler = AsyncIOScheduler(timezone=ZoneInfo(config.timezone))
     scheduler.add_job(
