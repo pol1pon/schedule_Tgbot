@@ -259,9 +259,14 @@ def _format_date_ru(date_str: str, today: date | None = None) -> str:
 def _is_async_lesson(lesson: dict[str, Any]) -> bool:
     if lesson.get("isAsync") or lesson.get("async"):
         return True
+    type_lesson = lesson.get("typeLesson")
+    type_lesson_name = (
+        type_lesson.get("name") if isinstance(type_lesson, dict) else type_lesson
+    )
     cabinet_name = (lesson.get("cabinet") or {}).get("name")
     subject_name = (lesson.get("subject") or {}).get("name")
     candidates = (
+        type_lesson_name,
         lesson.get("lessonType"),
         lesson.get("type"),
         lesson.get("format"),
@@ -274,6 +279,10 @@ def _is_async_lesson(lesson: dict[str, Any]) -> bool:
         if val and ("асинхр" in str(val).lower() or "async" in str(val).lower()):
             return True
     return False
+
+
+_LESSON_SEPARATOR = "------------"
+_DAY_SEPARATOR = "━━━━━━━━━━━━━━"
 
 
 def _lesson_header(lesson: dict[str, Any]) -> str:
@@ -302,8 +311,8 @@ def _format_lesson(
     async_badge = " <i>(асинхрон)</i>" if is_async else ""
 
     lines = [
-        f"{_lesson_header(lesson)}{extra_badge}{async_badge}{repl_badge}",
-        f"<b>{subject}</b>",
+        f"{_lesson_header(lesson)}{extra_badge}{repl_badge}",
+        f"<b>{subject}</b>{async_badge}",
     ]
 
     details: list[str] = []
@@ -413,14 +422,17 @@ def _format_day_lessons(lessons: list[dict[str, Any]], category: str) -> str:
                 parts.append(gap)
         parts.append(_format_lesson(lesson, category))
         prev_lesson = lesson
-    return "\n\n\n\n".join(parts)
+    return f"\n\n{_LESSON_SEPARATOR}\n\n".join(parts)
 
 
 def _chunk_day_blocks(header: str, day_blocks: list[str]) -> list[str]:
     messages: list[str] = []
     current = header
     for block in day_blocks:
-        candidate = f"{current}\n\n\n{block}\n"
+        if current == header:
+            candidate = f"{current}\n\n{block}\n"
+        else:
+            candidate = f"{current}\n\n{_DAY_SEPARATOR}\n\n{block}\n"
         if len(candidate) > 3800:
             messages.append(current.strip())
             current = f"{block}\n"
@@ -551,8 +563,8 @@ def _format_modified_slot(
             subj_line = f"<b>{html.escape(new_sig['subject'])}</b>"
 
         lines = [
-            f"{hdr} 🔄{async_badge}",
-            subj_line,
+            f"{hdr} 🔄",
+            f"{subj_line}{async_badge}",
         ]
 
         sub_parts: list[str] = []
@@ -674,7 +686,7 @@ def format_schedule_diff(
 
         day_header = f"📌 <b>{_format_date_ru(d, today=today)}</b>"
         if day_parts:
-            day_text = "\n\n\n\n".join(day_parts)
+            day_text = f"\n\n{_LESSON_SEPARATOR}\n\n".join(day_parts)
             day_blocks.append(f"{day_header}\n\n{day_text}")
         else:
             day_blocks.append(f"{day_header}\n\n<i>Нет занятий</i>")
