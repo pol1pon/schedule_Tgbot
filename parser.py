@@ -3,7 +3,7 @@ import html
 import json
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import aiohttp
@@ -246,23 +246,52 @@ def _format_role_header(category: str, target_name: str) -> str:
     return f"👨‍🏫 Преподаватель: <b>{html.escape(target_name)}</b>"
 
 
-def _format_date_ru(date_str: str) -> str:
+def _format_date_ru(date_str: str, today: date | None = None) -> str:
     try:
         dt = datetime.strptime(date_str, "%Y-%m-%d").date()
         weekday = WEEKDAYS_RU.get(dt.weekday(), "")
-        return f"{weekday}, {dt.strftime('%d.%m.%Y')}"
+        today_suffix = " (сегодня)" if today is not None and dt == today else ""
+        return f"{weekday}{today_suffix} · {dt.strftime('%d.%m.%Y')}"
     except ValueError:
         return date_str
 
 
-def _format_lesson(lesson: dict[str, Any], category: str) -> str:
-    num_badge = _format_lesson_number(lesson.get("lessonNumber", "?"))
-    start = lesson.get("startTime", "")
-    end = lesson.get("endTime", "")
-    time_part = f"{start}–{end}" if start and end else ""
+def _is_async_lesson(lesson: dict[str, Any]) -> bool:
+    if lesson.get("isAsync") or lesson.get("async"):
+        return True
+    cabinet_name = (lesson.get("cabinet") or {}).get("name")
+    subject_name = (lesson.get("subject") or {}).get("name")
+    candidates = (
+        lesson.get("lessonType"),
+        lesson.get("type"),
+        lesson.get("format"),
+        lesson.get("comment"),
+        lesson.get("note"),
+        cabinet_name,
+        subject_name,
+    )
+    for val in candidates:
+        if val and ("асинхр" in str(val).lower() or "async" in str(val).lower()):
+            return True
+    return False
 
+
+def _lesson_header(lesson: dict[str, Any]) -> str:
+    num = lesson.get("lessonNumber", "?")
+    start = str(lesson.get("startTime") or "").strip()
+    end = str(lesson.get("endTime") or "").strip()
+    time_part = f" <code>{html.escape(start)}–{html.escape(end)}</code>" if start and end else ""
+    return f"<b>{html.escape(str(num))} Пара</b>{time_part}"
+
+
+def _format_lesson(
+    lesson: dict[str, Any],
+    category: str,
+    extra_badge: str = "",
+) -> str:
     subject = html.escape(str((lesson.get("subject") or {}).get("name") or "Без названия"))
     cabinet = (lesson.get("cabinet") or {}).get("name")
+    is_async = _is_async_lesson(lesson)
 
     replacement = lesson.get("replacementType")
     repl_badge = (
@@ -270,16 +299,12 @@ def _format_lesson(lesson: dict[str, Any], category: str) -> str:
         if replacement and str(replacement).lower() != "none"
         else ""
     )
+    async_badge = " <i>(асинхрон)</i>" if is_async else ""
 
-    lines = [f"{num_badge} <b>{subject}</b>{repl_badge}"]
-
-    meta_parts: list[str] = []
-    if time_part:
-        meta_parts.append(f"🕒 <code>{time_part}</code>")
-    if cabinet:
-        meta_parts.append(f"🚪 ауд. <b>{html.escape(str(cabinet))}</b>")
-    if meta_parts:
-        lines.append(" · ".join(meta_parts))
+    lines = [
+        f"{_lesson_header(lesson)}{extra_badge}{async_badge}{repl_badge}",
+        f"<b>{subject}</b>",
+    ]
 
     details: list[str] = []
     if category == "groups":
@@ -297,7 +322,6 @@ def _format_lesson(lesson: dict[str, Any], category: str) -> str:
         ]
         if subgroups:
             details.append(f"подгр. {', '.join(subgroups)}")
-        detail_icon = "👤"
     else:
         groups = []
         for g in lesson.get("unionGroups") or []:
@@ -309,33 +333,140 @@ def _format_lesson(lesson: dict[str, Any], category: str) -> str:
                 groups.append(f"{g_name} (подгр. {sub})" if sub else str(g_name))
         if groups:
             details.append(html.escape(", ".join(groups)))
-        detail_icon = "👥"
 
+    sub_parts: list[str] = []
     if details:
-        lines.append(f"{detail_icon} <i>{' · '.join(details)}</i>")
+        sub_parts.append(f"<i>{' · '.join(details)}</i>")
+    if cabinet and not (
+        is_async and ("асинхр" in str(cabinet).lower() or "async" in str(cabinet).lower())
+    ):
+        sub_parts.append(f"ауд. <b>{html.escape(str(cabinet))}</b>")
+    if sub_parts:
+        lines.append(" - ".join(sub_parts))
 
     return "\n".join(lines)
+
+
+def _parse_hhmm(time_str: str) -> int | None:
+    try:
+        parts = time_str.strip().split(":")
+        if len(parts) != 2:
+            return None
+        return int(parts[0]) * 60 + int(parts[1])
+    except ValueError:
+        return None
+
+
+def _plural_ru(n: int, one: str, few: str, many: str) -> str:
+    if 11 <= (n % 100) <= 14:
+        return many
+    last = n % 10
+    if last == 1:
+        return one
+    if 2 <= last <= 4:
+        return few
+    return many
+
+
+def _format_duration_ru(minutes: int) -> str:
+    hours, mins = divmod(minutes, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours} {_plural_ru(hours, 'час', 'часа', 'часов')}")
+    if mins:
+        parts.append(f"{mins} мин.")
+    return " ".join(parts) if parts else "0 мин."
+
+
+def _format_gap(prev_lesson: dict[str, Any], curr_lesson: dict[str, Any]) -> str | None:
+    prev_end_min = _parse_hhmm(str(prev_lesson.get("endTime") or ""))
+    curr_start_min = _parse_hhmm(str(curr_lesson.get("startTime") or ""))
+    if prev_end_min is not None and curr_start_min is not None:
+        diff = curr_start_min - prev_end_min
+        if diff >= 30:
+            return f"⏳ <i>Окно: {_format_duration_ru(diff)}</i>"
+        return None
+
+    try:
+        prev_num = int(prev_lesson.get("lessonNumber") or 0)
+        curr_num = int(curr_lesson.get("lessonNumber") or 0)
+    except (TypeError, ValueError):
+        return None
+    if prev_num > 0 and curr_num > 0 and curr_num - prev_num > 1:
+        gap_count = curr_num - prev_num - 1
+        unit = _plural_ru(gap_count, "пара", "пары", "пар")
+        return f"⏳ <i>Окно: {gap_count} {unit}</i>"
+    return None
+
+
+def _format_day_lessons(lessons: list[dict[str, Any]], category: str) -> str:
+    sorted_lessons = sorted(
+        lessons,
+        key=lambda l: (int(l.get("lessonNumber") or 0), str(l.get("startTime") or "")),
+    )
+    parts: list[str] = []
+    prev_lesson: dict[str, Any] | None = None
+    for lesson in sorted_lessons:
+        if prev_lesson is not None:
+            gap = _format_gap(prev_lesson, lesson)
+            if gap:
+                parts.append(gap)
+        parts.append(_format_lesson(lesson, category))
+        prev_lesson = lesson
+    return "\n\n\n\n".join(parts)
+
+
+def _chunk_day_blocks(header: str, day_blocks: list[str]) -> list[str]:
+    messages: list[str] = []
+    current = header
+    for block in day_blocks:
+        candidate = f"{current}\n\n\n{block}\n"
+        if len(candidate) > 3800:
+            messages.append(current.strip())
+            current = f"{block}\n"
+        else:
+            current = candidate
+    if current.strip():
+        messages.append(current.strip())
+    return messages
 
 
 def format_day_schedule(schedule: WeekSchedule, target_date: date) -> str:
     date_iso = target_date.isoformat()
     day_lessons = [l for l in schedule.lessons if l.get("date") == date_iso]
-    day_lessons.sort(key=lambda l: (int(l.get("lessonNumber") or 0), str(l.get("startTime") or "")))
 
     header = (
-        f"📅 <b>{_format_date_ru(date_iso)}</b>\n"
+        f"📅 <b>{_format_date_ru(date_iso, today=target_date)}</b>\n"
         f"{_format_role_header(schedule.category, schedule.target_name)}\n"
     )
 
     if not day_lessons:
-        return header + "\nЗанятий нет 🎉"
+        return f"{header}\n\n<i>Нет занятий</i>"
 
-    body = "\n\n".join(_format_lesson(l, schedule.category) for l in day_lessons)
-    return f"{header}\n<blockquote>{body}</blockquote>"
+    body = _format_day_lessons(day_lessons, schedule.category)
+    return f"{header}\n\n{body}"
 
 
-def format_week_schedule(schedule: WeekSchedule, title_prefix: str = "📆 Расписание на неделю") -> list[str]:
-    """Format weekly schedule, splitting into chunks if message exceeds Telegram limit."""
+def _week_dates(schedule: WeekSchedule, extra_dates: set[str] | None = None) -> list[str]:
+    dates_set = {str(l.get("date") or "") for l in schedule.lessons if l.get("date")}
+    if extra_dates:
+        dates_set.update(d for d in extra_dates if d)
+    if schedule.start_date:
+        try:
+            start_dt = datetime.strptime(schedule.start_date, "%Y-%m-%d").date()
+            for offset in range(6):
+                dates_set.add((start_dt + timedelta(days=offset)).isoformat())
+        except ValueError:
+            pass
+    return sorted(dates_set)
+
+
+def format_week_schedule(
+    schedule: WeekSchedule,
+    title_prefix: str = "📆 Расписание на неделю",
+    today: date | None = None,
+) -> list[str]:
+    """Format weekly schedule as a table-like view, splitting into chunks if needed."""
     period = ""
     if schedule.start_date and schedule.end_date:
         try:
@@ -359,24 +490,196 @@ def format_week_schedule(schedule: WeekSchedule, title_prefix: str = "📆 Ра�
         by_date.setdefault(d, []).append(lesson)
 
     day_blocks: list[str] = []
-    for d in sorted(by_date.keys()):
-        lessons = sorted(
-            by_date[d],
-            key=lambda l: (int(l.get("lessonNumber") or 0), str(l.get("startTime") or "")),
-        )
-        lessons_text = "\n\n".join(_format_lesson(l, schedule.category) for l in lessons)
-        day_blocks.append(f"📌 <b>{_format_date_ru(d)}</b>\n<blockquote>{lessons_text}</blockquote>")
-
-    messages: list[str] = []
-    current = header
-    for block in day_blocks:
-        candidate = f"{current}\n{block}\n"
-        if len(candidate) > 3800:
-            messages.append(current.strip())
-            current = f"{block}\n"
+    for d in _week_dates(schedule):
+        day_header = f"📌 <b>{_format_date_ru(d, today=today)}</b>"
+        if d in by_date:
+            lessons_text = _format_day_lessons(by_date[d], schedule.category)
+            day_blocks.append(f"{day_header}\n\n{lessons_text}")
         else:
-            current = candidate
-    if current.strip():
-        messages.append(current.strip())
+            day_blocks.append(f"{day_header}\n\n<i>Нет занятий</i>")
 
-    return messages
+    return _chunk_day_blocks(header, day_blocks)
+
+
+def _lesson_signature(lesson: dict[str, Any], category: str) -> dict[str, Any]:
+    if category == "groups":
+        participants = sorted(
+            str(t.get("fio")) for t in (lesson.get("teachers") or []) if t and t.get("fio")
+        )
+    else:
+        participants = sorted(
+            f"{(g.get('group') or {}).get('name')} ({g.get('subgroup')})"
+            if g.get("subgroup")
+            else str((g.get("group") or {}).get("name"))
+            for g in (lesson.get("unionGroups") or [])
+            if g and (g.get("group") or {}).get("name")
+        )
+    return {
+        "subject": str((lesson.get("subject") or {}).get("name") or "Без названия"),
+        "cabinet": str((lesson.get("cabinet") or {}).get("name") or ""),
+        "time": f"{lesson.get('startTime', '')}–{lesson.get('endTime', '')}".strip("–"),
+        "participants": ", ".join(participants),
+        "replacement": str(lesson.get("replacementType") or ""),
+        "is_async": _is_async_lesson(lesson),
+    }
+
+
+def _format_modified_slot(
+    num: int,
+    old_group: list[dict[str, Any]],
+    new_group: list[dict[str, Any]],
+    category: str,
+) -> str:
+    if len(old_group) == 1 and len(new_group) == 1:
+        old_sig = _lesson_signature(old_group[0], category)
+        new_sig = _lesson_signature(new_group[0], category)
+
+        if old_sig["time"] != new_sig["time"]:
+            old_t = html.escape(old_sig["time"] or "—")
+            new_t = html.escape(new_sig["time"] or "—")
+            hdr = f"<b>{num} Пара</b> <s>{old_t}</s> → <code>{new_t}</code>"
+        else:
+            hdr = _lesson_header(new_group[0])
+
+        async_badge = " <i>(асинхрон)</i>" if new_sig["is_async"] else ""
+        if old_sig["subject"] != new_sig["subject"]:
+            subj_line = (
+                f"<s>{html.escape(old_sig['subject'])}</s> → "
+                f"<b>{html.escape(new_sig['subject'])}</b>"
+            )
+        else:
+            subj_line = f"<b>{html.escape(new_sig['subject'])}</b>"
+
+        lines = [
+            f"{hdr} 🔄{async_badge}",
+            subj_line,
+        ]
+
+        sub_parts: list[str] = []
+        if old_sig["participants"] != new_sig["participants"]:
+            old_p = html.escape(old_sig["participants"] or "—")
+            new_p = html.escape(new_sig["participants"] or "—")
+            sub_parts.append(f"<s>{old_p}</s> → <i>{new_p}</i>")
+        elif new_sig["participants"]:
+            sub_parts.append(f"<i>{html.escape(new_sig['participants'])}</i>")
+
+        if old_sig["cabinet"] != new_sig["cabinet"]:
+            old_cab = html.escape(old_sig["cabinet"] or "—")
+            new_cab = html.escape(new_sig["cabinet"] or "—")
+            sub_parts.append(f"ауд. <s>{old_cab}</s> → <b>{new_cab}</b>")
+        elif new_sig["cabinet"] and not (
+            new_sig["is_async"]
+            and ("асинхр" in new_sig["cabinet"].lower() or "async" in new_sig["cabinet"].lower())
+        ):
+            sub_parts.append(f"ауд. <b>{html.escape(new_sig['cabinet'])}</b>")
+
+        if sub_parts:
+            lines.append(" - ".join(sub_parts))
+
+        return "\n".join(lines)
+
+    old_text = "\n".join(_format_lesson(l, category) for l in old_group)
+    new_text = "\n".join(_format_lesson(l, category) for l in new_group)
+    return f"<b>{num} Пара</b> 🔄\n<i>Было:</i>\n{old_text}\n<i>Стало:</i>\n{new_text}"
+
+
+def format_schedule_diff(
+    old_lessons: list[dict[str, Any]],
+    new_schedule: WeekSchedule,
+    title_prefix: str = "🔔 Расписание обновилось!",
+    today: date | None = None,
+) -> list[str]:
+    """Format the full weekly schedule highlighting added, removed, and modified lessons."""
+    period = ""
+    if new_schedule.start_date and new_schedule.end_date:
+        try:
+            s = datetime.strptime(new_schedule.start_date, "%Y-%m-%d").strftime("%d.%m")
+            e = datetime.strptime(new_schedule.end_date, "%Y-%m-%d").strftime("%d.%m.%Y")
+            period = f" ({s}–{e})"
+        except ValueError:
+            period = f" ({new_schedule.start_date} — {new_schedule.end_date})"
+
+    header = (
+        f"<b>{html.escape(title_prefix)}{period}</b>\n"
+        f"{_format_role_header(new_schedule.category, new_schedule.target_name)}\n"
+    )
+
+    old_by_date: dict[str, dict[int, list[dict[str, Any]]]] = {}
+    for l in old_lessons:
+        d = str(l.get("date") or "")
+        num = int(l.get("lessonNumber") or 0)
+        old_by_date.setdefault(d, {}).setdefault(num, []).append(l)
+
+    new_by_date: dict[str, dict[int, list[dict[str, Any]]]] = {}
+    for l in new_schedule.lessons:
+        d = str(l.get("date") or "")
+        num = int(l.get("lessonNumber") or 0)
+        new_by_date.setdefault(d, {}).setdefault(num, []).append(l)
+
+    all_dates = _week_dates(new_schedule, extra_dates=set(old_by_date.keys()))
+    if not all_dates:
+        return [header + "\nНа этой неделе занятий нет 🎉"]
+
+    day_blocks: list[str] = []
+    for d in all_dates:
+        old_slots = old_by_date.get(d, {})
+        new_slots = new_by_date.get(d, {})
+        day_parts: list[str] = []
+        prev_active_lesson: dict[str, Any] | None = None
+
+        for num in sorted(set(old_slots.keys()) | set(new_slots.keys())):
+            old_group = old_slots.get(num, [])
+            new_group = new_slots.get(num, [])
+            if not old_group and new_group:
+                for l in sorted(new_group, key=lambda x: str(x.get("startTime") or "")):
+                    if prev_active_lesson is not None:
+                        gap = _format_gap(prev_active_lesson, l)
+                        if gap:
+                            day_parts.append(gap)
+                    day_parts.append(
+                        _format_lesson(
+                            l, new_schedule.category, extra_badge=" 🟢"
+                        )
+                    )
+                    prev_active_lesson = l
+            elif old_group and not new_group:
+                for l in old_group:
+                    subj = html.escape(str((l.get("subject") or {}).get("name") or "Без названия"))
+                    day_parts.append(f"{_lesson_header(l)} ❌\n<s>{subj}</s>")
+            else:
+                sorted_new = sorted(new_group, key=lambda x: str(x.get("startTime") or ""))
+                if prev_active_lesson is not None and sorted_new:
+                    gap = _format_gap(prev_active_lesson, sorted_new[0])
+                    if gap:
+                        day_parts.append(gap)
+
+                old_sigs = sorted(
+                    json.dumps(_lesson_signature(l, new_schedule.category), sort_keys=True)
+                    for l in old_group
+                )
+                new_sigs = sorted(
+                    json.dumps(_lesson_signature(l, new_schedule.category), sort_keys=True)
+                    for l in new_group
+                )
+                if old_sigs != new_sigs:
+                    day_parts.append(
+                        _format_modified_slot(num, old_group, new_group, new_schedule.category)
+                    )
+                else:
+                    for l in sorted_new:
+                        day_parts.append(_format_lesson(l, new_schedule.category))
+
+                if sorted_new:
+                    prev_active_lesson = sorted_new[-1]
+
+        day_header = f"📌 <b>{_format_date_ru(d, today=today)}</b>"
+        if day_parts:
+            day_text = "\n\n\n\n".join(day_parts)
+            day_blocks.append(f"{day_header}\n\n{day_text}")
+        else:
+            day_blocks.append(f"{day_header}\n\n<i>Нет занятий</i>")
+
+    if not day_blocks:
+        return format_week_schedule(new_schedule, title_prefix=title_prefix, today=today)
+
+    return _chunk_day_blocks(header, day_blocks)

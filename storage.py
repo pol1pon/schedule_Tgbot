@@ -1,8 +1,10 @@
+import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,18 @@ class Storage:
                 CREATE TABLE IF NOT EXISTS meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schedule_snapshots (
+                    category TEXT NOT NULL,
+                    target_id INTEGER NOT NULL,
+                    week_start TEXT NOT NULL,
+                    lessons_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (category, target_id, week_start)
                 )
                 """
             )
@@ -189,6 +203,54 @@ class Storage:
                 ON CONFLICT(key) DO UPDATE SET value = excluded.value
                 """,
                 (key, value),
+            )
+            conn.commit()
+
+    def get_snapshot(
+        self,
+        category: str,
+        target_id: int,
+        week_start: str,
+    ) -> list[dict[str, Any]] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """
+                SELECT lessons_json FROM schedule_snapshots
+                WHERE category = ? AND target_id = ? AND week_start = ?
+                """,
+                (category, target_id, week_start),
+            ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["lessons_json"])
+            return data if isinstance(data, list) else None
+        except json.JSONDecodeError:
+            return None
+
+    def save_snapshot(
+        self,
+        category: str,
+        target_id: int,
+        week_start: str,
+        lessons: list[dict[str, Any]],
+    ) -> None:
+        if not week_start:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        payload = json.dumps(lessons, ensure_ascii=False)
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                INSERT INTO schedule_snapshots (
+                    category, target_id, week_start, lessons_json, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(category, target_id, week_start) DO UPDATE SET
+                    lessons_json = excluded.lessons_json,
+                    updated_at = excluded.updated_at
+                """,
+                (category, target_id, week_start, payload, now),
             )
             conn.commit()
 

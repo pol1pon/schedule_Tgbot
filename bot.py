@@ -33,6 +33,7 @@ from parser import (
     WeekSchedule,
     compute_lessons_hash,
     format_day_schedule,
+    format_schedule_diff,
     format_week_schedule,
 )
 from storage import Storage, UserSubscription
@@ -292,6 +293,7 @@ def build_router(
             last_hash = schedule.content_hash
             last_week_start = schedule.start_date
             target_name = schedule.target_name
+            storage.save_snapshot(category, target_id, schedule.start_date, schedule.lessons)
         except Exception:
             logger.exception("Не удалось сразу получить расписание при выборе")
 
@@ -301,6 +303,9 @@ def build_router(
             )
             next_week_hash = next_schedule.content_hash
             next_week_start = next_schedule.start_date
+            storage.save_snapshot(
+                category, target_id, next_schedule.start_date, next_schedule.lessons
+            )
         except Exception:
             logger.exception("Не удалось сразу получить расписание на следующую неделю")
 
@@ -358,7 +363,7 @@ def build_router(
         today = datetime.now(tz).date()
         try:
             schedule = await client.get_week_schedule(sub.category, sub.target_id, today)
-            chunks = format_week_schedule(schedule)
+            chunks = format_week_schedule(schedule, today=today)
             await send_chunks(message.bot, message.chat.id, chunks)
         except Exception as exc:
             logger.exception("Ошибка получения расписания на неделю")
@@ -446,11 +451,24 @@ async def check_updates_job(
                 changed_users.append(sub.user_id)
 
         if changed_users:
-            chunks = format_week_schedule(
-                schedule, title_prefix="🔔 Расписание обновилось!"
-            )
+            today = datetime.now(tz).date()
+            old_lessons = storage.get_snapshot(category, target_id, schedule.start_date)
+            if old_lessons is not None:
+                chunks = format_schedule_diff(
+                    old_lessons,
+                    schedule,
+                    title_prefix="🔔 Расписание обновилось!",
+                    today=today,
+                )
+            else:
+                chunks = format_week_schedule(
+                    schedule, title_prefix="🔔 Расписание обновилось!", today=today
+                )
             await _send_schedule_notifications(bot, storage, changed_users, chunks)
 
+        storage.save_snapshot(
+            category, target_id, schedule.start_date, schedule.lessons
+        )
         storage.update_target_hash(
             category, target_id, schedule.content_hash, schedule.start_date
         )
@@ -488,12 +506,25 @@ async def check_updates_job(
             await _send_schedule_notifications(bot, storage, published_users, chunks)
 
         if updated_users:
-            chunks = format_week_schedule(
-                next_schedule,
-                title_prefix="🔔 Расписание на следующую неделю обновилось!",
+            old_next_lessons = storage.get_snapshot(
+                category, target_id, next_schedule.start_date
             )
+            if old_next_lessons is not None:
+                chunks = format_schedule_diff(
+                    old_next_lessons,
+                    next_schedule,
+                    title_prefix="🔔 Расписание на следующую неделю обновилось!",
+                )
+            else:
+                chunks = format_week_schedule(
+                    next_schedule,
+                    title_prefix="🔔 Расписание на следующую неделю обновилось!",
+                )
             await _send_schedule_notifications(bot, storage, updated_users, chunks)
 
+        storage.save_snapshot(
+            category, target_id, next_schedule.start_date, next_schedule.lessons
+        )
         storage.update_next_week_hash(
             category, target_id, next_schedule.content_hash, next_schedule.start_date
         )
@@ -512,9 +543,10 @@ async def weekly_schedule_job(
     tz = ZoneInfo(config.timezone)
     schedules = await _fetch_grouped_schedules(subs, client, tz)
 
+    today = datetime.now(tz).date()
     for (category, target_id), schedule in schedules.items():
         chunks = format_week_schedule(
-            schedule, title_prefix="📆 Еженедельное расписание"
+            schedule, title_prefix="📆 Еженедельное расписание", today=today
         )
         group_subs = [
             s for s in subs if s.category == category and s.target_id == target_id
